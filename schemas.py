@@ -175,6 +175,7 @@ class OLQScorecard(BaseModel):
 class TATState(TypedDict, total=False):
     candidate_info: Dict[str, Any]
     card_context: str
+    stimulus_image_description: Optional[str]
     story: str
     test_type: Optional[str]
     sentiment_data: Optional[Dict[str, Any]]

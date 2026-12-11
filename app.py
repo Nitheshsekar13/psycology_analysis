@@ -12,11 +12,11 @@ from dotenv import load_dotenv
 
 # Core modules
 from graph import tat_graph, stream_senior_assessor_debrief
-from transcriber import transcribe_handwritten_document, format_dossier_text
+from transcriber import transcribe_handwritten_document, describe_tat_stimulus_image, format_dossier_text
 from chat_engine import stream_chat_response
 from sample_data import SAMPLE_CANDIDATE_BALAJI, SAMPLE_CANDIDATE_PAVITHRA
 
-load_dotenv()
+load_dotenv(override=True)
 
 # Page configuration - Minimalist Gemini Web Look
 st.set_page_config(
@@ -192,11 +192,14 @@ with st.sidebar:
     st.caption("Col. (Dr.) Vikramaditya Rathore (SSB / CCDA)")
     
     api_key_input = st.text_input(
-        "Google Gemini API Key",
-        value=os.getenv("GOOGLE_API_KEY", ""),
+        "Google Gemini API Key (Optional Override)",
+        value="",
         type="password",
-        help="Reads GOOGLE_API_KEY from .env by default. Powers multimodal handwriting vision & streaming Q&A."
+        placeholder="Loaded from .env (paste here to override)" if os.getenv("GOOGLE_API_KEY") else "Paste your Gemini API key",
+        help="Uses GOOGLE_API_KEY from .env by default. Enter a key here only to temporarily override .env."
     )
+    if os.getenv("GOOGLE_API_KEY") and not api_key_input.strip():
+        st.caption("✅ Loaded `GOOGLE_API_KEY` from `.env`")
     
     st.markdown("---")
     st.markdown("#### 👤 Current Candidate Record")
@@ -255,6 +258,8 @@ for msg in st.session_state["messages"]:
     with st.chat_message(msg["role"], avatar=avatar):
         if msg.get("attachment"):
             st.markdown(f"<div class='file-pill'>📎 {msg['attachment']}</div>", unsafe_allow_html=True)
+        if msg.get("stimulus_image_bytes"):
+            st.image(msg["stimulus_image_bytes"], caption=f"TAT Stimulus: {msg.get('stimulus_image_name', 'Picture')}", width=260)
             
         st.markdown(msg["content"])
         
@@ -314,6 +319,97 @@ if not st.session_state["messages"]:
     """, unsafe_allow_html=True)
 
 
+def _guess_image_mime(filename: str) -> str:
+    fname = (filename or "").lower()
+    if fname.endswith(".png"):
+        return "image/png"
+    if fname.endswith(".webp"):
+        return "image/webp"
+    return "image/jpeg"
+
+
+def extract_story_from_file(up_file, api_key: str) -> str:
+    """Extracts candidate story/booklet text from TXT, DOCX, PDF, or handwritten image files."""
+    file_bytes = up_file.getvalue()
+    fname = up_file.name.lower()
+
+    if fname.endswith(".txt"):
+        return file_bytes.decode("utf-8", errors="replace").strip()
+
+    if fname.endswith(".docx"):
+        try:
+            import docx
+            doc = docx.Document(io.BytesIO(file_bytes))
+            return "\n\n".join([p.text for p in doc.paragraphs if p.text.strip()]).strip()
+        except Exception:
+            pass
+
+    extracted_text = ""
+    if fname.endswith(".pdf"):
+        try:
+            import pypdf
+            reader = pypdf.PdfReader(io.BytesIO(file_bytes))
+            extracted_text = "\n\n".join([p.extract_text() for p in reader.pages if p.extract_text()]).strip()
+        except Exception:
+            pass
+
+    if len(extracted_text) < 150:
+        mime = "application/pdf" if fname.endswith(".pdf") else _guess_image_mime(fname)
+        t_res = transcribe_handwritten_document(
+            file_bytes=file_bytes,
+            mime_type=mime,
+            api_key=api_key,
+        )
+        if t_res["success"]:
+            st.write(f"✅ Handwriting transcribed via {t_res['model_used']}.")
+            return t_res["transcription"]
+        st.write(f"⚠️ Handwriting OCR notice: {t_res.get('error')}")
+        return extracted_text
+
+    st.write("✅ Text layer extracted from document.")
+    return extracted_text
+
+
+# -----------------------------------------------------------------------------
+# TAT STIMULUS IMAGE + STUDENT STORY COMPOSER
+# -----------------------------------------------------------------------------
+with st.expander("🖼️ Upload TAT Stimulus Image + Student Story", expanded=not bool(st.session_state["messages"])):
+    col_img, col_story = st.columns([1, 1.4])
+    with col_img:
+        stimulus_file = st.file_uploader(
+            "1. TAT Stimulus Image (Picture shown to student)",
+            type=["png", "jpg", "jpeg", "webp"],
+            key="stimulus_image_uploader",
+            help="Upload the TAT picture/card shown to the student before writing the story.",
+        )
+        if stimulus_file is not None:
+            st.image(stimulus_file, caption=f"Stimulus: {stimulus_file.name}", use_container_width=True)
+
+    with col_story:
+        composer_candidate_name = st.text_input(
+            "Candidate Name",
+            value=st.session_state["current_dossier"].get("name", "Candidate"),
+            key="composer_candidate_name",
+        )
+        composer_story_text = st.text_area(
+            "2. Student's Story (Type/paste here or upload below)",
+            height=140,
+            placeholder="Paste or type the student's TAT story written for this image...",
+            key="composer_story_text",
+        )
+        composer_story_file = st.file_uploader(
+            "Or upload student's story / booklet (PDF, Image, DOCX, TXT)",
+            type=["pdf", "png", "jpg", "jpeg", "docx", "txt"],
+            key="composer_story_file",
+        )
+
+    evaluate_pair_clicked = st.button(
+        "🚀 Evaluate Image + Story",
+        type="primary",
+        use_container_width=True,
+    )
+
+
 # -----------------------------------------------------------------------------
 # CHAT INPUT BAR WITH '+' ICON FILE UPLOADER (GEMINI STYLE)
 # -----------------------------------------------------------------------------
@@ -324,11 +420,31 @@ chat_input_val = st.chat_input(
 )
 
 
-# Handle Preset Click (from chips)
+# Handle Preset Click, Image+Story Composer, or Chat Input
 prompt_text = ""
 uploaded_files = []
+stimulus_upload_info = None
+composer_story_payload = ""
 
-if st.session_state.get("pending_prompt"):
+if evaluate_pair_clicked:
+    has_story_input = bool(composer_story_text.strip()) or (composer_story_file is not None)
+    if not has_story_input:
+        st.warning("Please enter the student's story text or upload a story file.")
+    else:
+        if composer_candidate_name.strip():
+            st.session_state["current_dossier"]["name"] = composer_candidate_name.strip()
+        if stimulus_file is not None:
+            stimulus_upload_info = {
+                "name": stimulus_file.name,
+                "bytes": stimulus_file.getvalue(),
+                "mime": _guess_image_mime(stimulus_file.name),
+            }
+        if composer_story_file is not None:
+            uploaded_files = [composer_story_file]
+        composer_story_payload = composer_story_text.strip()
+        prompt_text = composer_story_payload or f"Please evaluate the student's story for stimulus image '{stimulus_file.name if stimulus_file else 'N/A'}'."
+
+elif st.session_state.get("pending_prompt"):
     p_data = st.session_state.pop("pending_prompt")
     prompt_text = p_data["text"]
     preset = p_data.get("preset")
@@ -378,8 +494,9 @@ elif chat_input_val:
 # -----------------------------------------------------------------------------
 # PROCESS INPUT (EVALUATION OR INTERACTIVE Q&A)
 # -----------------------------------------------------------------------------
-if prompt_text or uploaded_files:
-    effective_api_key = api_key_input or os.getenv("GOOGLE_API_KEY", "")
+if prompt_text or uploaded_files or stimulus_upload_info:
+    load_dotenv(override=True)
+    effective_api_key = (api_key_input or os.getenv("GOOGLE_API_KEY", "")).strip().strip('"').strip("'")
     
     if not effective_api_key:
         st.error("Google API Key missing. Please set GOOGLE_API_KEY in sidebar or `.env`.")
@@ -393,57 +510,55 @@ if prompt_text or uploaded_files:
     st.session_state["messages"].append({
         "role": "user",
         "content": user_display,
-        "attachment": attached_filename
+        "attachment": attached_filename,
+        "stimulus_image_bytes": stimulus_upload_info["bytes"] if stimulus_upload_info else None,
+        "stimulus_image_name": stimulus_upload_info["name"] if stimulus_upload_info else None,
     })
     
     with st.chat_message("user", avatar="👤"):
         if attached_filename:
             st.markdown(f"<div class='file-pill'>📎 {attached_filename}</div>", unsafe_allow_html=True)
+        if stimulus_upload_info:
+            st.image(stimulus_upload_info["bytes"], caption=f"TAT Stimulus: {stimulus_upload_info['name']}", width=260)
         st.markdown(user_display)
 
-    # 2. Process File If Uploaded
+    # 2A. Analyze TAT Stimulus Image if uploaded
+    if stimulus_upload_info:
+        with st.status(f"🖼️ Analyzing TAT Stimulus Image '{stimulus_upload_info['name']}'...", expanded=True) as stim_box:
+            s_res = describe_tat_stimulus_image(
+                image_bytes=stimulus_upload_info["bytes"],
+                mime_type=stimulus_upload_info["mime"],
+                api_key=effective_api_key,
+            )
+            if s_res["success"]:
+                st.session_state["current_dossier"]["stimulus_description"] = s_res["description"]
+                st.write(f"✅ Stimulus picture analyzed via {s_res['model_used']}.")
+                stim_box.update(label="✅ Stimulus Picture Analyzed!", state="complete", expanded=False)
+            else:
+                st.session_state["current_dossier"]["stimulus_description"] = ""
+                st.write(f"⚠️ Stimulus analysis notice: {s_res.get('error')}")
+                stim_box.update(label="⚠️ Stimulus Analysis Notice", state="error", expanded=False)
+    elif evaluate_pair_clicked:
+        # Clear stale stimulus description if evaluating a story without a stimulus image
+        st.session_state["current_dossier"]["stimulus_description"] = ""
+
+    # 2B. Process Story File or Typed Story
     if has_file:
         up_file = uploaded_files[0]
-        file_bytes = up_file.read()
-        fname = up_file.name.lower()
-        
-        with st.status(f"🔍 Reading '{up_file.name}' with Gemini Multimodal Vision...", expanded=True) as status_box:
-            st.write("📄 Processing scanned handwritten pages...")
-            
-            # Check for digital text
-            extracted_text = ""
-            if fname.endswith(".pdf"):
-                try:
-                    import pypdf
-                    reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-                    extracted_text = "\n\n".join([p.extract_text() for p in reader.pages if p.extract_text()]).strip()
-                except Exception:
-                    pass
-            
-            # If no digital text (scanned handwritten pages)
-            if len(extracted_text) < 150:
-                mime = "application/pdf" if fname.endswith(".pdf") else ("image/png" if fname.endswith(".png") else "image/jpeg")
-                t_res = transcribe_handwritten_document(
-                    file_bytes=file_bytes,
-                    mime_type=mime,
-                    api_key=effective_api_key
-                )
-                if t_res["success"]:
-                    extracted_text = t_res["transcription"]
-                    st.write(f"✅ Handwriting transcribed via {t_res['model_used']}.")
-                else:
-                    st.write(f"⚠️ Handwriting OCR notice: {t_res.get('error')}")
-            else:
-                st.write("✅ Text layer extracted from document.")
-                
+        with st.status(f"🔍 Reading '{up_file.name}'...", expanded=True) as status_box:
+            extracted_text = extract_story_from_file(up_file, effective_api_key)
             status_box.update(label="✅ Document Transcribed Successfully!", state="complete", expanded=False)
-            
-        # Update current dossier
+
+        if composer_story_payload:
+            extracted_text = f"{composer_story_payload}\n\n{extracted_text}".strip()
         st.session_state["current_dossier"]["text"] = extracted_text
-        st.session_state["current_dossier"]["name"] = up_file.name.rsplit(".", 1)[0].replace("_", " ").title()
+        if not evaluate_pair_clicked:
+            st.session_state["current_dossier"]["name"] = up_file.name.rsplit(".", 1)[0].replace("_", " ").title()
+    elif composer_story_payload:
+        st.session_state["current_dossier"]["text"] = composer_story_payload
 
     # 3. Determine Mode: NEW EVALUATION vs FOLLOW-UP Q&A
-    is_evaluation_request = has_file or ("preset" in locals() and preset is not None) or (
+    is_evaluation_request = evaluate_pair_clicked or has_file or ("preset" in locals() and preset is not None) or (
         "evaluate" in prompt_text.lower() or "assessment" in prompt_text.lower() or "dossier" in prompt_text.lower()
     ) and bool(st.session_state["current_dossier"]["text"])
 
@@ -457,6 +572,7 @@ if prompt_text or uploaded_files:
                 st.write("⚡ Node 4: 15 Officer-Like Qualities (OLQ) Matrix")
                 
                 cur_d = st.session_state["current_dossier"]
+                stim_desc = cur_d.get("stimulus_description", "")
                 initial_state = {
                     "candidate_info": {
                         "name": cur_d.get("name", "Candidate"),
@@ -464,7 +580,8 @@ if prompt_text or uploaded_files:
                         "academy": cur_d.get("academy", "CCDA / SSB"),
                         "entry": cur_d.get("entry", "Direct Entry")
                     },
-                    "card_context": "Complete Psychological Battery",
+                    "card_context": "TAT Picture Stimulus Assessment" if stim_desc else "Complete Psychological Battery",
+                    "stimulus_image_description": stim_desc,
                     "story": cur_d.get("text", "")[:7000]
                 }
                 
@@ -477,6 +594,11 @@ if prompt_text or uploaded_files:
                 
                 try:
                     pipeline_res = tat_graph.invoke(initial_state, config=run_config)
+                    node_errors = pipeline_res.get("errors") or []
+                    if node_errors:
+                        graph_status.update(label="⚠️ Evaluation Failed (API / Auth Error)", state="error", expanded=True)
+                        st.error("Evaluation failed in one or more analysis nodes:\n\n- " + "\n- ".join(node_errors))
+                        st.stop()
                     st.session_state["pipeline_result"] = pipeline_res
                     graph_status.update(label="✅ Psychological Evaluation Complete!", state="complete", expanded=False)
                 except Exception as e:
@@ -492,7 +614,24 @@ if prompt_text or uploaded_files:
                 for chunk in stream_senior_assessor_debrief(pipeline_res, config=run_config):
                     yield chunk
 
-            streamed_report = st.write_stream(stream_gen)
+            try:
+                streamed_report = st.write_stream(stream_gen)
+            except Exception as e:
+                err_msg = str(e)
+                upper_err = err_msg.upper()
+                if any(tok in upper_err for tok in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"]):
+                    st.error(
+                        f"Failed to stream Chief Assessor's debrief: {err_msg}\n\n"
+                        "Gemini servers are temporarily experiencing high demand or rate limits across fallback models. Please try again in a few seconds."
+                    )
+                elif any(tok in upper_err for tok in ["401", "UNAUTHENTICATED", "403", "PERMISSION_DENIED", "API KEY"]):
+                    st.error(
+                        f"Failed to stream Chief Assessor's debrief: {err_msg}\n\n"
+                        "Please verify your `GOOGLE_API_KEY` in `.env` (or sidebar override) and ensure the Generative Language API is enabled for that key."
+                    )
+                else:
+                    st.error(f"Failed to stream Chief Assessor's debrief: {err_msg}")
+                st.stop()
             
             olq = pipeline_res.get("olq_data", {})
             verdict = olq.get("recommendation_verdict", "BORDERLINE")

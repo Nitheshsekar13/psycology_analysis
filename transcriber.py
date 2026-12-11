@@ -11,7 +11,7 @@ from google.genai import types
 
 
 def get_genai_client(api_key: Optional[str] = None) -> genai.Client:
-    key = api_key or os.getenv("GOOGLE_API_KEY")
+    key = (api_key or os.getenv("GOOGLE_API_KEY") or "").strip().strip('"').strip("'")
     if not key:
         raise ValueError("Google API Key not found. Please provide or set GOOGLE_API_KEY in .env.")
     return genai.Client(api_key=key)
@@ -42,6 +42,91 @@ Transcribe faithfully:
 """
 
 
+STIMULUS_IMAGE_PROMPT = """You are a Senior Military Psychologist at a Defence Services Selection Board (SSB) analyzing a Thematic Apperception Test (TAT) stimulus picture.
+Describe this stimulus image objectively and concisely for psychometric evaluation of a candidate's story:
+1. Characters visible (approximate age, gender, posture, facial expression/mood, clothing/roles).
+2. Setting & Environment (location, lighting, background objects, props).
+3. Apparent situation, tension, or ambiguity (what problem, challenge, or emotional cue the picture presents).
+Keep the description factual and neutral (do not invent a story—only describe what is visually present)."""
+
+
+def _normalize_mime_type(mime_type: str) -> str:
+    m = (mime_type or "").lower().strip()
+    if m in ["pdf", "application/pdf"]:
+        return "application/pdf"
+    if m in ["png", "image/png"]:
+        return "image/png"
+    if m in ["jpg", "jpeg", "image/jpeg"]:
+        return "image/jpeg"
+    if m in ["webp", "image/webp"]:
+        return "image/webp"
+    return mime_type or "image/jpeg"
+
+
+def _run_multimodal_with_fallback(
+    part: types.Part,
+    instruction_text: str,
+    system_prompt: str,
+    api_key: Optional[str] = None,
+    preferred_model: str = "gemini-flash-lite-latest",
+    max_output_tokens: int = 8000,
+) -> Dict[str, Any]:
+    """Runs Gemini multimodal generation with fallback across available models."""
+    client = get_genai_client(api_key)
+    models_to_try = list(dict.fromkeys([preferred_model, "gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-latest"]))
+    last_error = None
+
+    for model_name in models_to_try:
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[part, types.Part.from_text(text=instruction_text)],
+                config=types.GenerateContentConfig(
+                    system_instruction=system_prompt,
+                    temperature=0.1,
+                    max_output_tokens=max_output_tokens,
+                ),
+            )
+            return {
+                "success": True,
+                "model_used": model_name,
+                "text": response.text or "",
+            }
+        except Exception as e:
+            last_error = e
+            continue
+
+    return {
+        "success": False,
+        "error": f"Failed with available models: {str(last_error)}",
+        "text": "",
+    }
+
+
+def describe_tat_stimulus_image(
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    api_key: Optional[str] = None,
+    preferred_model: str = "gemini-flash-lite-latest",
+) -> Dict[str, Any]:
+    """Generates an objective clinical description of a TAT stimulus picture."""
+    part = types.Part.from_bytes(data=image_bytes, mime_type=_normalize_mime_type(mime_type))
+    res = _run_multimodal_with_fallback(
+        part=part,
+        instruction_text="Describe this TAT stimulus picture objectively for psychometric story comparison.",
+        system_prompt=STIMULUS_IMAGE_PROMPT,
+        api_key=api_key,
+        preferred_model=preferred_model,
+        max_output_tokens=1000,
+    )
+    return {
+        "success": res["success"],
+        "model_used": res.get("model_used"),
+        "description": res["text"],
+        "error": res.get("error"),
+    }
+
+
 def transcribe_handwritten_document(
     file_bytes: bytes,
     mime_type: str = "application/pdf",
@@ -52,49 +137,20 @@ def transcribe_handwritten_document(
     Directly feeds the handwritten PDF or image bytes to Gemini Multimodal to transcribe.
     Falls back gracefully if the primary model is busy.
     """
-    client = get_genai_client(api_key)
-    
-    # Standardize mime_type
-    if mime_type.lower() in ["pdf", "application/pdf"]:
-        mime_type = "application/pdf"
-    elif mime_type.lower() in ["png", "image/png"]:
-        mime_type = "image/png"
-    elif mime_type.lower() in ["jpg", "jpeg", "image/jpeg"]:
-        mime_type = "image/jpeg"
-
-    part = types.Part.from_bytes(data=file_bytes, mime_type=mime_type)
-    
-    models_to_try = [preferred_model, "gemini-3.5-flash-lite", "gemini-flash-latest"]
-    last_error = None
-    
-    for model_name in models_to_try:
-        try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=[
-                    part,
-                    types.Part.from_text(text="Transcribe this handwritten defence academy psychological test booklet thoroughly following the instructions.")
-                ],
-                config=types.GenerateContentConfig(
-                    system_instruction=TRANSCRIBE_SYSTEM_PROMPT,
-                    temperature=0.1,
-                    max_output_tokens=8000
-                )
-            )
-            raw_text = response.text or ""
-            return {
-                "success": True,
-                "model_used": model_name,
-                "transcription": raw_text
-            }
-        except Exception as e:
-            last_error = e
-            continue
-            
+    part = types.Part.from_bytes(data=file_bytes, mime_type=_normalize_mime_type(mime_type))
+    res = _run_multimodal_with_fallback(
+        part=part,
+        instruction_text="Transcribe this handwritten defence academy psychological test booklet thoroughly following the instructions.",
+        system_prompt=TRANSCRIBE_SYSTEM_PROMPT,
+        api_key=api_key,
+        preferred_model=preferred_model,
+        max_output_tokens=8000,
+    )
     return {
-        "success": False,
-        "error": f"Failed to transcribe document with available models: {str(last_error)}",
-        "transcription": ""
+        "success": res["success"],
+        "model_used": res.get("model_used"),
+        "transcription": res["text"],
+        "error": res.get("error"),
     }
 
 

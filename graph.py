@@ -5,7 +5,8 @@ converging on Node 5 (State Aggregator & Senior Assessing Officer Persona).
 """
 
 import os
-from typing import Dict, Any, Optional
+import time
+from typing import Dict, Any, Optional, List, Type
 from dotenv import load_dotenv
 
 from langchain_core.prompts import ChatPromptTemplate
@@ -21,22 +22,48 @@ from schemas import (
     OLQScorecard,
 )
 
-load_dotenv()
+load_dotenv(override=True)
 
 
-def get_gemini_client(model_name: str = "gemini-flash-lite-latest", api_key: str = None, temperature: float = 0.2):
+DEFAULT_MODEL = "gemini-flash-lite-latest"
+FALLBACK_MODELS = [
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-latest",
+]
+
+
+def _candidate_models(preferred_model: Optional[str]) -> List[str]:
+    """Returns deduplicated ordered list of models starting with preferred_model."""
+    models: List[str] = []
+    for m in [preferred_model or DEFAULT_MODEL, *FALLBACK_MODELS]:
+        if m and m not in models:
+            models.append(m)
+    return models
+
+
+def _is_retryable_model_error(exc: Exception) -> bool:
+    """True for transient capacity/quota/model-availability errors; False for auth errors."""
+    msg = str(exc).upper()
+    if any(tok in msg for tok in ["401", "UNAUTHENTICATED", "API KEY NOT VALID", "403", "PERMISSION_DENIED"]):
+        return False
+    return any(
+        tok in msg
+        for tok in ["503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED", "HIGH DEMAND", "OVERLOADED", "NOT_FOUND", "404"]
+    )
+
+
+def get_gemini_client(model_name: str = DEFAULT_MODEL, api_key: str = None, temperature: float = 0.2):
     """
     Initializes the Google Gemini client via langchain-google-genai.
-    Defaults to gemini-flash-lite-latest for optimal free-tier quota, high speed, and zero 429 errors.
+    Defaults to gemini-flash-lite-latest for optimal free-tier quota and high speed.
     """
-    key = api_key or os.getenv("GOOGLE_API_KEY")
+    key = (api_key or os.getenv("GOOGLE_API_KEY") or "").strip().strip('"').strip("'")
     if not key:
         raise ValueError("Google API Key not provided. Set GOOGLE_API_KEY in environment or UI.")
 
-    selected_model = model_name or "gemini-flash-lite-latest"
-    # Ensure obsolete or quota-exhausted models are mapped to active working model
-    if any(k in selected_model for k in ["3.5-flash", "3.6-flash", "3.8-flash", "2.5-flash"]):
-        selected_model = "gemini-flash-lite-latest"
+    selected_model = model_name or DEFAULT_MODEL
 
     return ChatGoogleGenerativeAI(
         model=selected_model,
@@ -44,6 +71,101 @@ def get_gemini_client(model_name: str = "gemini-flash-lite-latest", api_key: str
         temperature=temperature,
         max_output_tokens=4000,
     )
+
+
+def _invoke_structured_with_fallback(
+    prompt: ChatPromptTemplate,
+    schema: Type[Any],
+    inputs: Dict[str, Any],
+    model_name: Optional[str],
+    api_key: Optional[str],
+    temperature: float = 0.1,
+) -> Any:
+    """Invokes a structured-output chain, falling back across models on transient 503/429 errors."""
+    last_error: Optional[Exception] = None
+    for idx, m in enumerate(_candidate_models(model_name)):
+        try:
+            llm = get_gemini_client(model_name=m, api_key=api_key, temperature=temperature)
+            chain = prompt | llm.with_structured_output(schema)
+            return chain.invoke(inputs)
+        except Exception as e:
+            last_error = e
+            if not _is_retryable_model_error(e):
+                raise
+            if idx < len(FALLBACK_MODELS) - 1:
+                time.sleep(0.4)
+    if last_error:
+        raise last_error
+
+
+def _build_effective_context(state: TATState) -> str:
+    """Combines card_context with any TAT stimulus picture description."""
+    base_ctx = state.get("card_context", "Standard SSB Psychological Battery")
+    stim = (state.get("stimulus_image_description") or "").strip()
+    if stim:
+        return f"{base_ctx}\n\nTAT STIMULUS PICTURE SHOWN TO CANDIDATE:\n{stim}"
+    return base_ctx
+
+
+def _build_debrief_prompt_and_inputs(state: TATState):
+    """Builds the shared Chief Assessor prompt template and payload for sync and streaming debriefs."""
+    prompt = ChatPromptTemplate.from_messages([
+        (
+            "system",
+            "You are Col. (Dr.) Vikramaditya Rathore, Chief Assessor and Senior Military Psychologist at the prestigious CCD Academy (Aim-Act-Achieve).\n"
+            "You have evaluated thousands of officer candidates across Armed Forces Selection Boards (SSB).\n"
+            "You are authoritative, razor-sharp in psychodynamic deduction, yet deeply constructive and mentoring.\n\n"
+            "Your objective: Synthesize all analytical metrics (Sentiment, Murray Traits, Problem-Solving, and 15 OLQ Factors) "
+            "into a comprehensive, polished Candidate Psychological Assessment Dossier & Debrief.\n\n"
+            "Structure your debrief strictly with the following military-psychometric sections:\n"
+            "1. 🎖️ **OFFICER CANDIDATE DOSSIER & TEST OVERVIEW**\n"
+            "   - Candidate Identity, Entry Stream, Test Scope (TAT / WAT / SRT / SDT / PIQ)\n"
+            "   - Core Psychological Premise and Narrative Archetype\n\n"
+            "2. 📊 **15 OFFICER-LIKE QUALITIES (OLQ) EVALUATION MATRIX**\n"
+            "   - Factor I (Planning & Organizing): Reasoning Ability, Effective Intelligence, Organizing, Expression\n"
+            "   - Factor II (Social Adjustment): Social Adaptability, Cooperation, Sense of Responsibility\n"
+            "   - Factor III (Social Effectiveness): Initiative, Self-Confidence, Decision Speed, Group Influence, Liveliness\n"
+            "   - Factor IV (Dynamic): Determination, Courage, Stamina\n\n"
+            "3. 🔍 **PROJECTION OF THE INNER HERO & SUB-CONSCIOUS DRIVE (MANSA)**\n"
+            "   - Hero Identification and Projected Self-Concept in TAT stories\n"
+            "   - Murray's Motivational Constellation (nAch vs nPow vs nAff) and Environmental Press\n\n"
+            "4. ⚡ **STRESS TOLERANCE, DEFENSE MECHANISMS & ASSOCIATIVE REFLEXES**\n"
+            "   - Affective Valence, Anxiety handling under time press (WAT analysis)\n"
+            "   - Crisis Handling, Flight vs Fight response, avoidance vs constructive action (SRT analysis)\n\n"
+            "5. ⚖️ **TRIANGULATION & AUTHENTICITY ANALYSIS (MANSA vs VACHA vs KARMANA)**\n"
+            "   - Cross-battery congruence: Does the candidate's conscious Self-Description (SDT) and PIQ match the unconscious impulses revealed in TAT, WAT, and SRT?\n"
+            "   - Signs of artificial coaching, passive dependency on authorities, or genuine officer potential\n\n"
+            "6. 🎖️ **CHIEF ASSESSOR'S RECOMMENDATION VERDICT & CLINICAL DIAGNOSIS**\n"
+            "   - Final Verdict: [RECOMMENDED / NOT RECOMMENDED / BORDERLINE]\n"
+            "   - Decisive psychological rationale and core officer potential\n\n"
+            "7. 🎯 **TARGETED PSYCHOLOGICAL DEVELOPMENT ROADMAP**\n"
+            "   - 3-4 specific, actionable developmental prescriptions for the candidate to address root psychological vulnerabilities\n\n"
+            "Maintain an authoritative military psychological tone: clear, direct, perceptive, and grounded in DIPR and Murray's psychodynamic principles."
+        ),
+        (
+            "human",
+            "Synthesize the debrief using the following structured inputs:\n\n"
+            "CANDIDATE INFO: {candidate_info}\n"
+            "TEST CONTEXT: {card_context}\n"
+            "CANDIDATE WRITTEN RESPONSES / DOSSIER:\n\"\"\"{story}\"\"\"\n\n"
+            "ANALYTICAL METRICS (JSON):\n"
+            "- Node 1 (Sentiment & Tone): {sentiment_data}\n"
+            "- Node 2 (Murray Psychometric Traits): {personality_data}\n"
+            "- Node 3 (Problem-Solving & Locus of Control): {problem_solving_data}\n"
+            "- Node 4 (15 OLQ Scorecard & Recommendation): {olq_data}\n\n"
+            "Generate the authoritative debrief now."
+        )
+    ])
+    inputs = {
+        "candidate_info": state.get("candidate_info", {}),
+        "card_context": _build_effective_context(state),
+        "story": state.get("story", ""),
+        "sentiment_data": state.get("sentiment_data", {}),
+        "personality_data": state.get("personality_data", {}),
+        "problem_solving_data": state.get("problem_solving_data", {}),
+        "olq_data": state.get("olq_data", {}),
+    }
+    return prompt, inputs
 
 
 # -------------------------------------------------------------------------
@@ -56,10 +178,7 @@ def sentiment_node(state: TATState, config: Optional[RunnableConfig] = None) -> 
     """
     configurable = (config or {}).get("configurable", {})
     api_key = configurable.get("api_key")
-    model_name = configurable.get("model_name", "gemini-flash-lite-latest")
-
-    llm = get_gemini_client(model_name=model_name, api_key=api_key, temperature=0.1)
-    structured_llm = llm.with_structured_output(SentimentAnalysis)
+    model_name = configurable.get("model_name", DEFAULT_MODEL)
 
     prompt = ChatPromptTemplate.from_messages([
         (
@@ -76,11 +195,17 @@ def sentiment_node(state: TATState, config: Optional[RunnableConfig] = None) -> 
     ])
 
     try:
-        chain = prompt | structured_llm
-        result: SentimentAnalysis = chain.invoke({
-            "card_context": state.get("card_context", "Standard SSB Psychological Battery"),
-            "story": state.get("story", "")
-        })
+        result: SentimentAnalysis = _invoke_structured_with_fallback(
+            prompt=prompt,
+            schema=SentimentAnalysis,
+            inputs={
+                "card_context": _build_effective_context(state),
+                "story": state.get("story", ""),
+            },
+            model_name=model_name,
+            api_key=api_key,
+            temperature=0.1,
+        )
         return {"sentiment_data": result.model_dump()}
     except Exception as e:
         return {
@@ -106,10 +231,7 @@ def murray_traits_node(state: TATState, config: Optional[RunnableConfig] = None)
     """
     configurable = (config or {}).get("configurable", {})
     api_key = configurable.get("api_key")
-    model_name = configurable.get("model_name", "gemini-flash-lite-latest")
-
-    llm = get_gemini_client(model_name=model_name, api_key=api_key, temperature=0.1)
-    structured_llm = llm.with_structured_output(MurrayTraits)
+    model_name = configurable.get("model_name", DEFAULT_MODEL)
 
     prompt = ChatPromptTemplate.from_messages([
         (
@@ -130,11 +252,17 @@ def murray_traits_node(state: TATState, config: Optional[RunnableConfig] = None)
     ])
 
     try:
-        chain = prompt | structured_llm
-        result: MurrayTraits = chain.invoke({
-            "card_context": state.get("card_context", "Standard SSB Psychological Battery"),
-            "story": state.get("story", "")
-        })
+        result: MurrayTraits = _invoke_structured_with_fallback(
+            prompt=prompt,
+            schema=MurrayTraits,
+            inputs={
+                "card_context": _build_effective_context(state),
+                "story": state.get("story", ""),
+            },
+            model_name=model_name,
+            api_key=api_key,
+            temperature=0.1,
+        )
         return {"personality_data": result.model_dump()}
     except Exception as e:
         return {
@@ -160,10 +288,7 @@ def problem_solving_node(state: TATState, config: Optional[RunnableConfig] = Non
     """
     configurable = (config or {}).get("configurable", {})
     api_key = configurable.get("api_key")
-    model_name = configurable.get("model_name", "gemini-flash-lite-latest")
-
-    llm = get_gemini_client(model_name=model_name, api_key=api_key, temperature=0.1)
-    structured_llm = llm.with_structured_output(ProblemSolvingAnalysis)
+    model_name = configurable.get("model_name", DEFAULT_MODEL)
 
     prompt = ChatPromptTemplate.from_messages([
         (
@@ -183,11 +308,17 @@ def problem_solving_node(state: TATState, config: Optional[RunnableConfig] = Non
     ])
 
     try:
-        chain = prompt | structured_llm
-        result: ProblemSolvingAnalysis = chain.invoke({
-            "card_context": state.get("card_context", "Standard SSB Psychological Battery"),
-            "story": state.get("story", "")
-        })
+        result: ProblemSolvingAnalysis = _invoke_structured_with_fallback(
+            prompt=prompt,
+            schema=ProblemSolvingAnalysis,
+            inputs={
+                "card_context": _build_effective_context(state),
+                "story": state.get("story", ""),
+            },
+            model_name=model_name,
+            api_key=api_key,
+            temperature=0.1,
+        )
         return {"problem_solving_data": result.model_dump()}
     except Exception as e:
         return {
@@ -218,10 +349,7 @@ def olq_matrix_node(state: TATState, config: Optional[RunnableConfig] = None) ->
     """
     configurable = (config or {}).get("configurable", {})
     api_key = configurable.get("api_key")
-    model_name = configurable.get("model_name", "gemini-flash-lite-latest")
-
-    llm = get_gemini_client(model_name=model_name, api_key=api_key, temperature=0.1)
-    structured_llm = llm.with_structured_output(OLQScorecard)
+    model_name = configurable.get("model_name", DEFAULT_MODEL)
 
     prompt = ChatPromptTemplate.from_messages([
         (
@@ -239,17 +367,25 @@ def olq_matrix_node(state: TATState, config: Optional[RunnableConfig] = None) ->
         (
             "human",
             "CANDIDATE INFO: {candidate_info}\n"
+            "TEST & STIMULUS CONTEXT: {card_context}\n"
             "CANDIDATE DOSSIER / RESPONSES:\n\n{story}\n\n"
             "Generate the full OLQ scorecard and recommendation verdict now."
         )
     ])
 
     try:
-        chain = prompt | structured_llm
-        result: OLQScorecard = chain.invoke({
-            "candidate_info": state.get("candidate_info", {}),
-            "story": state.get("story", "")
-        })
+        result: OLQScorecard = _invoke_structured_with_fallback(
+            prompt=prompt,
+            schema=OLQScorecard,
+            inputs={
+                "candidate_info": state.get("candidate_info", {}),
+                "card_context": _build_effective_context(state),
+                "story": state.get("story", ""),
+            },
+            model_name=model_name,
+            api_key=api_key,
+            temperature=0.1,
+        )
         return {"olq_data": result.model_dump()}
     except Exception as e:
         return {
@@ -281,69 +417,25 @@ def senior_officer_debrief_node(state: TATState, config: Optional[RunnableConfig
     """
     configurable = (config or {}).get("configurable", {})
     api_key = configurable.get("api_key")
-    model_name = configurable.get("model_name", "gemini-flash-lite-latest")
-
-    llm = get_gemini_client(model_name=model_name, api_key=api_key, temperature=0.3)
-
-    prompt = ChatPromptTemplate.from_messages([
-        (
-            "system",
-            "You are Col. (Dr.) Vikramaditya Rathore, Chief Assessor and Senior Military Psychologist at the prestigious CCD Academy (Aim-Act-Achieve).\n"
-            "You have evaluated thousands of officer candidates across Armed Forces Selection Boards (SSB).\n"
-            "You are authoritative, razor-sharp in psychodynamic deduction, yet deeply constructive and mentoring.\n\n"
-            "Your objective: Synthesize all analytical metrics (Sentiment, Murray Traits, Problem-Solving, and 15 OLQ Factors) "
-            "into a comprehensive, polished Candidate Psychological Assessment Dossier & Debrief.\n\n"
-            "Structure your debrief strictly with the following military-psychometric sections:\n"
-            "1. 🎖️ **OFFICER CANDIDATE DOSSIER & TEST OVERVIEW**\n"
-            "   - Candidate Identity, Entry Stream, Test Scope (TAT / WAT / SRT / SDT / PIQ)\n"
-            "   - Core Psychological Premise and Narrative Archetype\n\n"
-            "2. 📊 **15 OFFICER-LIKE QUALITIES (OLQ) EVALUATION MATRIX**\n"
-            "   - Factor I (Planning & Organizing): Reasoning Ability, Effective Intelligence, Organizing, Expression\n"
-            "   - Factor II (Social Adjustment): Social Adaptability, Cooperation, Sense of Responsibility\n"
-            "   - Factor III (Social Effectiveness): Initiative, Self-Confidence, Decision Speed, Group Influence, Liveliness\n"
-            "   - Factor IV (Dynamic): Determination, Courage, Stamina\n\n"
-            "3. 🔍 **PROJECTION OF THE INNER HERO & SUB-CONSCIOUS DRIVE (MANSA)**\n"
-            "   - Hero Identification and Projected Self-Concept in TAT stories\n"
-            "   - Murray's Motivational Constellation (nAch vs nPow vs nAff) and Environmental Press\n\n"
-            "4. ⚡ **STRESS TOLERANCE, DEFENSE MECHANISMS & ASSOCIATIVE REFLEXES**\n"
-            "   - Affective Valence, Anxiety handling under time press (WAT analysis)\n"
-            "   - Crisis Handling, Flight vs Fight response, avoidance vs constructive action (SRT analysis)\n\n"
-            "5. ⚖️ **TRIANGULATION & AUTHENTICITY ANALYSIS (MANSA vs VACHA vs KARMANA)**\n"
-            "   - Cross-battery congruence: Does the candidate's conscious Self-Description (SDT) and PIQ match the unconscious impulses revealed in TAT, WAT, and SRT?\n"
-            "   - Signs of artificial coaching, passive dependency on authorities, or genuine officer potential\n\n"
-            "6. 🎖️ **CHIEF ASSESSOR'S RECOMMENDATION VERDICT & CLINICAL DIAGNOSIS**\n"
-            "   - Final Verdict: [RECOMMENDED / NOT RECOMMENDED / BORDERLINE]\n"
-            "   - Decisive psychological rationale and core officer potential\n\n"
-            "7. 🎯 **TARGETED PSYCHOLOGICAL DEVELOPMENT ROADMAP**\n"
-            "   - 3-4 specific, actionable developmental prescriptions for the candidate to address root psychological vulnerabilities\n\n"
-            "Maintain an authoritative military psychological tone: clear, direct, perceptive, and grounded in DIPR and Murray's psychodynamic principles."
-        ),
-        (
-            "human",
-            "Synthesize the debrief using the following structured inputs:\n\n"
-            "CANDIDATE INFO: {candidate_info}\n"
-            "TEST CONTEXT: {card_context}\n"
-            "CANDIDATE WRITTEN RESPONSES / DOSSIER:\n\"\"\"{story}\"\"\"\n\n"
-            "ANALYTICAL METRICS (JSON):\n"
-            "- Node 1 (Sentiment & Tone): {sentiment_data}\n"
-            "- Node 2 (Murray Psychometric Traits): {personality_data}\n"
-            "- Node 3 (Problem-Solving & Locus of Control): {problem_solving_data}\n"
-            "- Node 4 (15 OLQ Scorecard & Recommendation): {olq_data}\n\n"
-            "Generate the authoritative debrief now."
-        )
-    ])
+    model_name = configurable.get("model_name", DEFAULT_MODEL)
+    prompt, inputs = _build_debrief_prompt_and_inputs(state)
 
     try:
-        chain = prompt | llm
-        response = chain.invoke({
-            "candidate_info": state.get("candidate_info", {}),
-            "card_context": state.get("card_context", "Standard SSB Psychological Battery"),
-            "story": state.get("story", ""),
-            "sentiment_data": state.get("sentiment_data", {}),
-            "personality_data": state.get("personality_data", {}),
-            "problem_solving_data": state.get("problem_solving_data", {}),
-            "olq_data": state.get("olq_data", {})
-        })
+        last_error: Optional[Exception] = None
+        response = None
+        for idx, m in enumerate(_candidate_models(model_name)):
+            try:
+                llm = get_gemini_client(model_name=m, api_key=api_key, temperature=0.3)
+                response = (prompt | llm).invoke(inputs)
+                break
+            except Exception as e:
+                last_error = e
+                if not _is_retryable_model_error(e):
+                    raise
+                if idx < len(FALLBACK_MODELS) - 1:
+                    time.sleep(0.4)
+        if response is None and last_error is not None:
+            raise last_error
         raw = response.content
         if isinstance(raw, list):
             report_text = "".join([c.get("text", "") if isinstance(c, dict) else str(c) for c in raw])
@@ -362,79 +454,41 @@ Please verify your Google Gemini API key and quota."""
 def stream_senior_assessor_debrief(state: TATState, config: Optional[RunnableConfig] = None):
     """
     Generator that streams the Chief Assessor report token by token for real-time text generation in the UI.
+    Falls back across Gemini models on transient 503/429 errors before any chunk is emitted.
     """
     configurable = (config or {}).get("configurable", {})
     api_key = configurable.get("api_key")
-    model_name = configurable.get("model_name", "gemini-flash-lite-latest")
+    model_name = configurable.get("model_name", DEFAULT_MODEL)
+    prompt, inputs = _build_debrief_prompt_and_inputs(state)
 
-    llm = get_gemini_client(model_name=model_name, api_key=api_key, temperature=0.3)
+    last_error: Optional[Exception] = None
+    candidates = _candidate_models(model_name)
+    for idx, m in enumerate(candidates):
+        yielded = False
+        try:
+            llm = get_gemini_client(model_name=m, api_key=api_key, temperature=0.3)
+            for chunk in (prompt | llm).stream(inputs):
+                if hasattr(chunk, "content"):
+                    c = chunk.content
+                    if isinstance(c, list):
+                        text = "".join([item.get("text", "") if isinstance(item, dict) else str(item) for item in c])
+                    else:
+                        text = str(c)
+                else:
+                    text = str(chunk)
+                if text:
+                    yielded = True
+                    yield text
+            return
+        except Exception as e:
+            last_error = e
+            if yielded or not _is_retryable_model_error(e):
+                raise
+            if idx < len(candidates) - 1:
+                time.sleep(0.5)
 
-    prompt = ChatPromptTemplate.from_messages([
-        (
-            "system",
-            "You are Col. (Dr.) Vikramaditya Rathore, Chief Assessor and Senior Military Psychologist at the prestigious CCD Academy (Aim-Act-Achieve).\n"
-            "You have evaluated thousands of officer candidates across Armed Forces Selection Boards (SSB).\n"
-            "You are authoritative, razor-sharp in psychodynamic deduction, yet deeply constructive and mentoring.\n\n"
-            "Your objective: Synthesize all analytical metrics (Sentiment, Murray Traits, Problem-Solving, and 15 OLQ Factors) "
-            "into a comprehensive, polished Candidate Psychological Assessment Dossier & Debrief.\n\n"
-            "Structure your debrief strictly with the following military-psychometric sections:\n"
-            "1. 🎖️ **OFFICER CANDIDATE DOSSIER & TEST OVERVIEW**\n"
-            "   - Candidate Identity, Entry Stream, Test Scope (TAT / WAT / SRT / SDT / PIQ)\n"
-            "   - Core Psychological Premise and Narrative Archetype\n\n"
-            "2. 📊 **15 OFFICER-LIKE QUALITIES (OLQ) EVALUATION MATRIX**\n"
-            "   - Factor I (Planning & Organizing): Reasoning Ability, Effective Intelligence, Organizing, Expression\n"
-            "   - Factor II (Social Adjustment): Social Adaptability, Cooperation, Sense of Responsibility\n"
-            "   - Factor III (Social Effectiveness): Initiative, Self-Confidence, Decision Speed, Group Influence, Liveliness\n"
-            "   - Factor IV (Dynamic): Determination, Courage, Stamina\n\n"
-            "3. 🔍 **PROJECTION OF THE INNER HERO & SUB-CONSCIOUS DRIVE (MANSA)**\n"
-            "   - Hero Identification and Projected Self-Concept in TAT stories\n"
-            "   - Murray's Motivational Constellation (nAch vs nPow vs nAff) and Environmental Press\n\n"
-            "4. ⚡ **STRESS TOLERANCE, DEFENSE MECHANISMS & ASSOCIATIVE REFLEXES**\n"
-            "   - Affective Valence, Anxiety handling under time press (WAT analysis)\n"
-            "   - Crisis Handling, Flight vs Fight response, avoidance vs constructive action (SRT analysis)\n\n"
-            "5. ⚖️ **TRIANGULATION & AUTHENTICITY ANALYSIS (MANSA vs VACHA vs KARMANA)**\n"
-            "   - Cross-battery congruence: Does the candidate's conscious Self-Description (SDT) and PIQ match the unconscious impulses revealed in TAT, WAT, and SRT?\n"
-            "   - Signs of artificial coaching, passive dependency on authorities, or genuine officer potential\n\n"
-            "6. 🎖️ **CHIEF ASSESSOR'S RECOMMENDATION VERDICT & CLINICAL DIAGNOSIS**\n"
-            "   - Final Verdict: [RECOMMENDED / NOT RECOMMENDED / BORDERLINE]\n"
-            "   - Decisive psychological rationale and core officer potential\n\n"
-            "7. 🎯 **TARGETED PSYCHOLOGICAL DEVELOPMENT ROADMAP**\n"
-            "   - 3-4 specific, actionable developmental prescriptions for the candidate to address root psychological vulnerabilities\n\n"
-            "Maintain an authoritative military psychological tone: clear, direct, perceptive, and grounded in DIPR and Murray's psychodynamic principles."
-        ),
-        (
-            "human",
-            "Synthesize the debrief using the following structured inputs:\n\n"
-            "CANDIDATE INFO: {candidate_info}\n"
-            "TEST CONTEXT: {card_context}\n"
-            "CANDIDATE WRITTEN RESPONSES / DOSSIER:\n\"\"\"{story}\"\"\"\n\n"
-            "ANALYTICAL METRICS (JSON):\n"
-            "- Node 1 (Sentiment & Tone): {sentiment_data}\n"
-            "- Node 2 (Murray Psychometric Traits): {personality_data}\n"
-            "- Node 3 (Problem-Solving & Locus of Control): {problem_solving_data}\n"
-            "- Node 4 (15 OLQ Scorecard & Recommendation): {olq_data}\n\n"
-            "Generate the authoritative debrief now."
-        )
-    ])
-
-    chain = prompt | llm
-    for chunk in chain.stream({
-        "candidate_info": state.get("candidate_info", {}),
-        "card_context": state.get("card_context", "Standard SSB Psychological Battery"),
-        "story": state.get("story", ""),
-        "sentiment_data": state.get("sentiment_data", {}),
-        "personality_data": state.get("personality_data", {}),
-        "problem_solving_data": state.get("problem_solving_data", {}),
-        "olq_data": state.get("olq_data", {})
-    }):
-        if hasattr(chunk, "content"):
-            c = chunk.content
-            if isinstance(c, list):
-                yield "".join([item.get("text", "") if isinstance(item, dict) else str(item) for item in c])
-            else:
-                yield str(c)
-        else:
-            yield str(chunk)
+    if last_error is not None:
+        raise last_error
 
 
 # -------------------------------------------------------------------------

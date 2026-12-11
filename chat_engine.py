@@ -10,7 +10,7 @@ from google.genai import types
 
 
 def get_chat_client(api_key: Optional[str] = None) -> genai.Client:
-    key = api_key or os.getenv("GOOGLE_API_KEY")
+    key = (api_key or os.getenv("GOOGLE_API_KEY") or "").strip().strip('"').strip("'")
     if not key:
         raise ValueError("Google API Key not found. Please provide or set GOOGLE_API_KEY in .env.")
     return genai.Client(api_key=key)
@@ -60,6 +60,12 @@ def build_assessor_system_instruction(
     
     # Truncate dossier if extremely long for system prompt balance
     dossier_snippet = dossier_text[:5000] if dossier_text else "No dossier uploaded yet."
+    stimulus_desc = (candidate_info.get("stimulus_description") or (pipeline_result or {}).get("stimulus_image_description") or "").strip()
+    stimulus_section = (
+        f"\nTAT STIMULUS PICTURE SHOWN TO CANDIDATE:\n\"\"\"\n{stimulus_desc}\n\"\"\"\n"
+        if stimulus_desc
+        else ""
+    )
     
     return f"""You are Col. (Dr.) Vikramaditya Rathore, Chief Assessor and Senior Military Psychologist at the Defence Services Selection Board (SSB / CCDA).
 You have evaluated thousands of officer candidates across Army, Navy, and Air Force boards.
@@ -89,6 +95,7 @@ CANDIDATE'S ACTUAL WRITTEN TEST RECORD:
 \"\"\"
 {dossier_snippet}
 \"\"\"
+{stimulus_section}
 
 BEHAVIORAL DIRECTIVES FOR ANSWERING QUESTIONS:
 1. Address the user directly as a candidate or reviewing officer with military discipline and psychological precision.
@@ -128,7 +135,7 @@ def stream_chat_response(
             )
         )
         
-    models_to_try = [model_name, "gemini-3.5-flash-lite", "gemini-flash-latest"]
+    models_to_try = list(dict.fromkeys([model_name, "gemini-2.5-flash-lite", "gemini-3.5-flash-lite", "gemini-flash-latest"]))
     last_error = None
     
     for m in models_to_try:
